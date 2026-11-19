@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+
+data/
+output/
+weights/
+*.xlsx
+*.csv
+*.png
+*.bmp
+*.tif
+*.tiff
