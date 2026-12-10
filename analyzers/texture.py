@@ -163,38 +163,73 @@ class TextureAnalyzer(BaseAnalyzer):
         med = float(np.median(vals))
         mad = max(float(np.median(np.abs(vals - med))) * 1.4826, 1e-4)
 
-        thresh = med + 2.8 * mad
-        blob_mask = ((texture > thresh) & mask).astype(np.uint8)
+        # Двусторонний поиск: ловим и светлые (пирит/кальцит), и темные (поры/органика) включения
+        dev = np.abs(texture - med)
+        mask_area = float(mask.sum())
+
+        # 1. Мелкие точки (1-4 пикселя) без морфологического стирания — критично для класса "<=1-2%"
+        tiny_mask = ((dev > 3.2 * mad) & mask).astype(np.uint8)
+        n_tiny, _, stats_tiny, _ = cv2.connectedComponentsWithStats(tiny_mask, connectivity=8)
+        tiny_areas = stats_tiny[1:, cv2.CC_STAT_AREA] if n_tiny > 1 else np.array([], dtype=float)
+        tiny_areas = tiny_areas[(tiny_areas >= 1) & (tiny_areas <= 6)]
+
+        # 2. Крупные/средние пятна (с очисткой от одиночного шума)
+        thresh = 2.8 * mad
+        blob_mask = ((dev > thresh) & mask).astype(np.uint8)
         blob_mask = cv2.morphologyEx(blob_mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
 
         num_labels, _, stats, _ = cv2.connectedComponentsWithStats(blob_mask, connectivity=8)
         areas = stats[1:, cv2.CC_STAT_AREA] if num_labels > 1 else np.array([], dtype=float)
-        areas = areas[areas >= 3]
+        areas = areas[areas >= 2]
 
-        mask_area = float(mask.sum())
         total_blob_area = float(areas.sum()) if areas.size > 0 else 0.0
-        peak_val = float(np.percentile(vals, 99.5))
+        peak_val = float(np.percentile(np.abs(vals - med), 99.5))
 
         return {
             "blobs_count": float(areas.size),
             "blobs_area_ratio": float(total_blob_area / mask_area),
             "blobs_mean_size": float(areas.mean()) if areas.size > 0 else 0.0,
             "blobs_max_size": float(areas.max()) if areas.size > 0 else 0.0,
-            "blobs_peak_contrast": float((peak_val - med) / mad),
+            "blobs_peak_contrast": float(peak_val / mad),
+            "tiny_blobs_count": float(tiny_areas.size),
+            "tiny_blobs_ratio": float(tiny_areas.sum() / mask_area) if tiny_areas.size > 0 else 0.0,
         }
 
     @staticmethod
     def _extract_ridge_features(texture: np.ndarray, mask: np.ndarray) -> Dict[str, float]:
-        smoothed = ndi.gaussian_filter(texture, sigma=1.5)
-        ridge_map = sato(smoothed, sigmas=(1, 2, 3), black_ridges=False)
+        smoothed = ndi.gaussian_filter(texture, sigma=0.7)
+        # Ищем как светлые, так и темные прожилки/слои, берем максимум отклика
+        #ridge_bright = sato(smoothed, sigmas=(0.5, 1, 2, 3), black_ridges=False)
+        #ridge_dark = sato(smoothed, sigmas=(0.5, 1, 2, 3), black_ridges=True)
+        ridge_map = sato(smoothed, sigmas=(0.5, 1, 2, 3), black_ridges=False)
         ridge_vals = ridge_map[mask]
 
         med = float(np.median(ridge_vals))
         active = ridge_vals > (med + 2.0 * np.std(ridge_vals))
+        active_vals = ridge_vals[active]
+
+        if active_vals.size >= 5:
+            ridge_cv = float(np.std(active_vals) / (np.mean(active_vals) + 1e-6))
+        else:
+            ridge_cv = 0.0
+
+        # Извилистость / неравномерность слоев: дисперсия направления градиента на активных линиях
+        gy, gx = np.gradient(smoothed)
+        active_2d = (ridge_map > (med + 2.0 * np.std(ridge_vals))) & mask
+        if np.sum(active_2d) >= 10:
+            # Удваиваем угол (2*theta), чтобы противоположные стороны линии (0 и pi) не гасили друг друга
+            angles2 = 2.0 * np.arctan2(gy[active_2d], gx[active_2d])
+            # Круговая дисперсия (0 = идеально параллельные прямые линии, 1 = хаотично изогнутые)
+            r_mean = float(np.hypot(np.mean(np.cos(angles2)), np.mean(np.sin(angles2))))
+            ridge_angle_disp = 1.0 - r_mean
+        else:
+            ridge_angle_disp = 1.0
 
         return {
             "sato_q95": float(np.percentile(ridge_vals, 95)),
             "sato_area_ratio": float(active.mean()),
+            "sato_ridge_cv": ridge_cv,
+            "sato_angle_disp": ridge_angle_disp,
         }
 
     def _extract_gabor_features(self, texture: np.ndarray, mask: np.ndarray) -> Dict[str, float]:
